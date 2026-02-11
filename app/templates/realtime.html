@@ -189,6 +189,35 @@
             color: var(--muted);
             font-size: .95rem
         }
+
+        .settings {
+            display: grid;
+            gap: 10px;
+            margin: 14px auto 0;
+            max-width: 420px;
+            text-align: left
+        }
+
+        .settings label {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            font-size: .95rem;
+            color: #111827
+        }
+
+        .settings input[type="checkbox"] {
+            width: 18px;
+            height: 18px
+        }
+
+        .settings select {
+            margin-left: auto;
+            padding: 6px 10px;
+            border-radius: 10px;
+            border: 1px solid var(--border);
+            background: #fff
+        }
     </style>
 </head>
 
@@ -199,6 +228,25 @@
                 <h1>Chirp</h1>
                 <p id="status">Click to connect, then start talking.</p>
                 <button id="connect"><span class="btn-icon" aria-hidden="true"></span><span class="btn-label">Connect & Start Talking</span></button>
+                <div class="settings">
+                    <label>
+                        <input type="checkbox" id="lowBandwidth">
+                        Low bandwidth audio (G.711)
+                    </label>
+                    <label>
+                        <input type="checkbox" id="enableTranscribe" checked>
+                        Enable transcription (uses tokens)
+                    </label>
+                    <label>
+                        Max output tokens
+                        <select id="maxOut">
+                            <option value="80">80</option>
+                            <option value="120">120</option>
+                            <option value="200" selected>200</option>
+                            <option value="350">350</option>
+                        </select>
+                    </label>
+                </div>
                 <audio id="remoteAudio" autoplay hidden></audio>
             </div>
         </section>
@@ -218,7 +266,10 @@
             btnLabel: document.querySelector('#connect .btn-label'),
             status: document.getElementById('status'),
             audio: document.getElementById('remoteAudio'),
-            transcript: document.getElementById('transcriptBody')
+            transcript: document.getElementById('transcriptBody'),
+            lowBw: document.getElementById('lowBandwidth'),
+            transcribe: document.getElementById('enableTranscribe'),
+            maxOut: document.getElementById('maxOut')
         };
 
         // State
@@ -227,8 +278,22 @@
             dc: null,
             ms: null,
             connected: false,
+            connecting: false,
             tearingDown: false
         };
+
+        // Session config (overridable via query params)
+        const params = new URLSearchParams(window.location.search);
+        const LOW_BANDWIDTH = params.get('low_bw') === '1';
+        const TRANSCRIBE = params.get('transcribe') !== '0';
+        const MAX_OUTPUT_TOKENS = Number.parseInt(params.get('max_out') || '200', 10);
+
+        // Initialize UI from query params (if present)
+        if (params.has('low_bw')) el.lowBw.checked = LOW_BANDWIDTH;
+        if (params.has('transcribe')) el.transcribe.checked = TRANSCRIBE;
+        if (params.has('max_out') && Number.isFinite(MAX_OUTPUT_TOKENS)) {
+            el.maxOut.value = String(MAX_OUTPUT_TOKENS);
+        }
 
         // UI helpers
         const UI = {
@@ -390,7 +455,12 @@
         }
 
         async function startCall() {
+            if (S.connecting || S.connected) return;
             try {
+                const lowBandwidth = el.lowBw.checked;
+                const transcribe = el.transcribe.checked;
+                const maxOut = Number.parseInt(el.maxOut.value || '200', 10);
+                S.connecting = true;
                 el.btn.disabled = true;
                 UI.setStatus('Requesting session...');
                 const {
@@ -405,8 +475,9 @@
 
                 S.pc.oniceconnectionstatechange = () => {
                     const st = S.pc.iceConnectionState;
-                    if (st === 'connected') {
+                    if (st === 'connected' || st === 'completed') {
                         S.connected = true;
+                        S.connecting = false;
                         UI.setStatus('Connected — speak now');
                         UI.setLive(true);
                         el.btn.disabled = false;
@@ -436,31 +507,22 @@
                     S.dc.send(JSON.stringify({
                         type: 'session.update',
                         session: {
+                            // Lower bandwidth: G.711 (8kHz) vs PCM16 (24kHz)
+                            input_audio_format: lowBandwidth ? 'g711_ulaw' : 'pcm16',
+                            output_audio_format: lowBandwidth ? 'g711_ulaw' : 'pcm16',
+                            // Limit output length to reduce token usage
+                            max_output_tokens: Number.isFinite(maxOut) ? maxOut : 200,
+                            // Disable text output if transcription is off
+                            output_modalities: transcribe ? ['audio', 'text'] : ['audio'],
                             instructions: 'You are a friendly voice assistant who speaks in English. Keep replies short.',
                             voice: 'verse',
                             turn_detection: {
                                 type: 'server_vad',
                                 silence_duration_ms: 400
                             },
-                            input_audio_transcription: {
+                            input_audio_transcription: transcribe ? {
                                 model: 'gpt-4o-mini-transcribe'
-                            }
-                        }
-                    }));
-                    // Initial user "message" (valid input type)
-                    S.dc.send(JSON.stringify({
-                        type: 'response.create',
-                        response: {
-                            modalities: ['audio', 'text'],
-                            conversation: 'auto',
-                            input: [{
-                                type: 'message',
-                                role: 'user',
-                                content: [{
-                                    type: 'input_text',
-                                    text: 'Say hello and tell me one thing you can help with.'
-                                }]
-                            }]
+                            } : null
                         }
                     }));
                 };
@@ -496,6 +558,7 @@
                 UI.setLive(false);
                 el.btn.disabled = false;
                 S.connected = false;
+                S.connecting = false;
             }
         }
 
@@ -526,6 +589,7 @@
                 el.audio.hidden = true;
             } finally {
                 S.connected = false;
+                S.connecting = false;
                 UI.setLive(false);
                 el.btn.disabled = false;
                 S.tearingDown = false;
